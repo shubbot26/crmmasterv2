@@ -1,0 +1,2752 @@
+{
+  "name": "AKAR CRM V3 — Complete System",
+  "nodes": [
+    {
+      "id": "wf1-webhook",
+      "name": "WF1: Lead Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "path": "akar-lead-intake",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-lead-intake"
+    },
+    {
+      "id": "wf1-fetchusers",
+      "name": "FetchUsers",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        40
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Users_Master"
+      }
+    },
+    {
+      "id": "wf1-fetchleads",
+      "name": "FetchAllLeads",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        160
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Master"
+      }
+    },
+    {
+      "id": "wf1-validate",
+      "name": "validateAndDedup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        100
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const users = $('FetchUsers').all().map(i => i.json);\n  const existingLeads = $('FetchAllLeads').all().map(i => i.json);\n\n  const required = ['customerName', 'customerPhone', 'vehicleInterest', 'source'];\n  for (const f of required) {\n    if (!body[f] || String(body[f]).trim() === '') {\n      throw new Error(`Missing required field: ${f}`);\n    }\n  }\n\n  const phone = String(body.customerPhone).replace(/\\D/g, '').slice(-10);\n  if (phone.length !== 10) throw new Error('Invalid phone (need 10 digits)');\n  const email = (body.customerEmail || '').toLowerCase().trim();\n  const nameNorm = String(body.customerName).toLowerCase().replace(/[^a-z]/g, '');\n\n  function similarity(a, b) {\n    if (!a || !b) return 0;\n    const len = Math.max(a.length, b.length);\n    if (!len) return 1;\n    let match = 0;\n    for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] === b[i]) match++;\n    return match / len;\n  }\n\n  let isDuplicate = false, duplicateOf = null, duplicateReason = null;\n  for (const lead of existingLeads) {\n    if (!lead || !lead.leadId) continue;\n    if (lead.status === 'Archived' || lead.status === 'Lost') continue;\n    const lp = String(lead.customerPhone || '').replace(/\\D/g, '').slice(-10);\n    const le = String(lead.customerEmail || '').toLowerCase().trim();\n    const ln = String(lead.customerName || '').toLowerCase().replace(/[^a-z]/g, '');\n\n    if (lp && lp === phone) {\n      isDuplicate = true; duplicateOf = lead.leadId; duplicateReason = 'phone'; break;\n    }\n    if (email && le && le === email) {\n      isDuplicate = true; duplicateOf = lead.leadId; duplicateReason = 'email'; break;\n    }\n    if (ln && nameNorm && similarity(ln, nameNorm) >= 0.88 && lp.slice(-4) === phone.slice(-4)) {\n      isDuplicate = true; duplicateOf = lead.leadId; duplicateReason = 'name+phone-suffix'; break;\n    }\n  }\n\n  // CRITICAL FIX #11 — strict salesperson assignment\n  let assignedTo = body.assignedTo;\n  if (!assignedTo) {\n    const active = users.filter(u => u.role === 'Salesperson' && u.status === 'Active');\n    if (!active.length) throw new Error('Salesperson required — no active salespeople available');\n    const pick = active.sort((a, b) => (a.activeLeadCount || 0) - (b.activeLeadCount || 0))[0];\n    assignedTo = pick.userId;\n  }\n  const validUser = users.find(u => u.userId === assignedTo && u.status === 'Active');\n  if (!validUser) throw new Error(`Salesperson required — ${assignedTo} not found in Users_Master or inactive`);\n\n  const leadId = 'LEAD-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();\n  const now = new Date().toISOString();\n\n  return [{\n    json: {\n      isDuplicate, duplicateOf, duplicateReason,\n      leadId,\n      customerName: body.customerName,\n      customerPhone: phone,\n      customerEmail: email,\n      vehicleInterest: body.vehicleInterest,\n      source: body.source,\n      assignedTo,\n      telegramChatId: validUser.telegramChatId || '',\n      status: isDuplicate ? 'Duplicate' : 'New',\n      createdAt: now,\n      assignedAt: now,\n      priority: body.priority || 'Normal',\n      notes: body.notes || ''\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf1-ifdup",
+      "name": "Is Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.isDuplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "wf1-respDup",
+      "name": "Respond Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1080,
+        40
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": false, \"duplicate\": true, \"duplicateOf\": \"{{ $json.duplicateOf }}\", \"reason\": \"{{ $json.duplicateReason }}\" }"
+      }
+    },
+    {
+      "id": "wf1-writeLead",
+      "name": "Write Lead to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        160
+      ],
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Master",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf1-writeSLA",
+      "name": "Init SLA Record",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1280,
+        160
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "SLA_Tracker",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "slaId": "={{ $json.leadId }}-SLA",
+            "leadId": "={{ $json.leadId }}",
+            "assignedTo": "={{ $json.assignedTo }}",
+            "assignedAt": "={{ $json.assignedAt }}",
+            "firstResponseSLA": 30,
+            "firstRespondedAt": "",
+            "escalationLevel": 0,
+            "status": "Open"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf1-audit",
+      "name": "WF1 Audit Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        160
+      ],
+      "parameters": {
+        "jsCode": "  const data = $input.first().json;\n  return [{\n    json: {\n      auditId: 'AUD-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),\n      action: 'LEAD_CREATED',\n      entity: 'Lead',\n      entityId: data.leadId,\n      actor: data.assignedTo,\n      payload: JSON.stringify({\n        customerName: data.customerName,\n        customerPhone: data.customerPhone,\n        source: data.source,\n        vehicleInterest: data.vehicleInterest\n      }),\n      timestamp: new Date().toISOString(),\n      // pass through for downstream telegram node\n      leadId: data.leadId,\n      customerName: data.customerName,\n      customerPhone: data.customerPhone,\n      vehicleInterest: data.vehicleInterest,\n      telegramChatId: data.telegramChatId,\n      assignedTo: data.assignedTo\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf1-writeAudit",
+      "name": "Write Audit Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1680,
+        160
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Audit_Log",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "auditId": "={{ $json.auditId }}",
+            "action": "={{ $json.action }}",
+            "entity": "={{ $json.entity }}",
+            "entityId": "={{ $json.entityId }}",
+            "actor": "={{ $json.actor }}",
+            "payload": "={{ $json.payload }}",
+            "timestamp": "={{ $json.timestamp }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf1-fetchInvBtn",
+      "name": "FetchInventoryForButtons",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1680,
+        300
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master"
+      }
+    },
+    {
+      "id": "wf1-buildBtns",
+      "name": "buildVariantButtons",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        230
+      ],
+      "parameters": {
+        "jsCode": "  const lead = $input.first().json;\n  const inventory = $('FetchInventoryForButtons').all().map(i => i.json);\n  const crypto = require('crypto');\n\n  const available = inventory.filter(v =>\n    v.status === 'Available' &&\n    (String(v.model || '').toLowerCase().includes(String(lead.vehicleInterest || '').toLowerCase()) ||\n     String(lead.vehicleInterest || '').toLowerCase().includes(String(v.model || '').toLowerCase()))\n  );\n\n  const mapRows = [];\n  const inlineKeyboard = [];\n\n  if (available.length === 0) {\n    // CRITICAL FIX #13 — never send empty keyboard\n    const shortKey = 'NO' + crypto.randomBytes(3).toString('hex').toUpperCase();\n    mapRows.push({\n      shortKey, leadId: lead.leadId, variant: 'NONE', color: 'NONE',\n      vinId: '', createdAt: new Date().toISOString(), used: false, action: 'NOTIFY_BACK'\n    });\n    inlineKeyboard.push([\n      { text: '🔔 Notify me when available', callback_data: 'cb:' + shortKey }\n    ]);\n  } else {\n    const uniqueCombos = {};\n    for (const v of available) {\n      const k = (v.variant || '') + '|' + (v.color || '');\n      if (!uniqueCombos[k]) uniqueCombos[k] = v;\n    }\n    const combos = Object.values(uniqueCombos).slice(0, 10); // Telegram limit: keep reasonable\n    for (const v of combos) {\n      const shortKey = crypto.randomBytes(4).toString('hex').toUpperCase(); // 8 chars\n      const cbData = 'cb:' + shortKey;\n      // Assert 64-byte limit\n      if (Buffer.byteLength(cbData, 'utf8') > 64) {\n        throw new Error('callback_data exceeds 64 bytes');\n      }\n      mapRows.push({\n        shortKey,\n        leadId: lead.leadId,\n        variant: v.variant,\n        color: v.color,\n        vinId: v.vinId || '',\n        createdAt: new Date().toISOString(),\n        used: false,\n        action: 'SELECT_VARIANT'\n      });\n      inlineKeyboard.push([\n        { text: `${v.variant} — ${v.color}`, callback_data: cbData }\n      ]);\n    }\n  }\n\n  // CRITICAL FIX #3 — strict Telegram payload\n  return [{\n    json: {\n      leadId: lead.leadId,\n      chatId: lead.telegramChatId,\n      text: `🚗 Available variants for ${lead.customerName}\\nPlease pick one for lead ${lead.leadId}:`,\n      reply_markup: { inline_keyboard: inlineKeyboard },\n      _callbackMapRows: mapRows\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf1-writeCbMap",
+      "name": "Write Callback_Map Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        2080,
+        300
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Callback_Map",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "shortKey": "={{ $json.shortKey }}",
+            "leadId": "={{ $json.leadId }}",
+            "variant": "={{ $json.variant }}",
+            "color": "={{ $json.color }}",
+            "vinId": "={{ $json.vinId }}",
+            "createdAt": "={{ $json.createdAt }}",
+            "used": "={{ $json.used }}",
+            "action": "={{ $json.action }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf1-splitCb",
+      "name": "Split Callback Rows",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        2080,
+        160
+      ],
+      "parameters": {
+        "fieldToSplitOut": "_callbackMapRows",
+        "options": {}
+      }
+    },
+    {
+      "id": "wf1-notifyTg",
+      "name": "Notify Salesperson (Buttons)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2280,
+        230
+      ],
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "reply_markup": "={{ JSON.stringify({ inline_keyboard: $json.reply_markup.inline_keyboard }) }}",
+          "parse_mode": "Markdown"
+        }
+      }
+    },
+    {
+      "id": "wf1-response",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2480,
+        230
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"leadId\": \"{{ $json.leadId }}\" }"
+      }
+    },
+    {
+      "id": "wf2-webhook",
+      "name": "WF2: Telegram Callback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        600
+      ],
+      "parameters": {
+        "path": "akar-telegram-callback",
+        "httpMethod": "POST",
+        "responseMode": "onReceived"
+      },
+      "webhookId": "akar-akar-telegram-callback"
+    },
+    {
+      "id": "wf2-decode",
+      "name": "decodeCallbackData",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        600
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const cq = body.callback_query || {};\n  const raw = String(cq.data || '');\n  if (!raw.startsWith('cb:')) throw new Error('Invalid callback_data prefix');\n  const shortKey = raw.slice(3);\n  if (!/^[A-Z0-9]{4,16}$/.test(shortKey)) throw new Error('Invalid shortKey format');\n  return [{\n    json: {\n      shortKey,\n      fromChatId: cq.from && cq.from.id,\n      callbackQueryId: cq.id,\n      messageId: cq.message && cq.message.message_id\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf2-fetchCbMap",
+      "name": "FetchCallbackMap",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        680,
+        600
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Callback_Map"
+      }
+    },
+    {
+      "id": "wf2-lookup",
+      "name": "lookupCallbackMap",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        600
+      ],
+      "parameters": {
+        "jsCode": "  const { shortKey, fromChatId, callbackQueryId } = $input.first().json;\n  const rows = $('FetchCallbackMap').all().map(i => i.json);\n  const row = rows.find(r => r.shortKey === shortKey);\n  if (!row) throw new Error(`shortKey ${shortKey} not found in Callback_Map`);\n  if (row.used === true || row.used === 'TRUE' || row.used === 'true') {\n    throw new Error(`shortKey ${shortKey} already consumed`);\n  }\n  // Optional expiry: 24h\n  const created = new Date(row.createdAt).getTime();\n  if (!isNaN(created) && Date.now() - created > 24 * 3600 * 1000) {\n    throw new Error(`shortKey ${shortKey} expired`);\n  }\n  return [{\n    json: {\n      shortKey,\n      leadId: row.leadId,\n      variant: row.variant,\n      color: row.color,\n      vinId: row.vinId,\n      action: row.action || 'SELECT_VARIANT',\n      fromChatId,\n      callbackQueryId\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf2-markUsed",
+      "name": "Mark Callback Used",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        600
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Callback_Map",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "shortKey": "={{ $json.shortKey }}",
+            "used": true
+          }
+        }
+      }
+    },
+    {
+      "id": "wf2-triggerBooking",
+      "name": "Trigger Booking Init",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        600
+      ],
+      "parameters": {
+        "url": "={{ $env.N8N_WEBHOOK_URL }}/webhook/akar-booking-init",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ leadId: $json.leadId, variant: $json.variant, color: $json.color, vinId: $json.vinId, action: $json.action, fromChatId: $json.fromChatId }) }}"
+      }
+    },
+    {
+      "id": "wf3-webhook",
+      "name": "WF3: Quotation Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        900
+      ],
+      "parameters": {
+        "path": "akar-create-quotation",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-create-quotation"
+    },
+    {
+      "id": "wf3-fetchUsers",
+      "name": "WF3 FetchUsers",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        900
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Users_Master"
+      }
+    },
+    {
+      "id": "wf3-calc",
+      "name": "calculateDiscount",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        900
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const users = $('WF3 FetchUsers').all().map(i => i.json);\n  const actor = users.find(u => u.userId === body.actorUserId);\n  if (!actor) throw new Error(`Actor ${body.actorUserId} not found`);\n  const userRole = actor.role;\n\n  const caCap = Number(actor.discountCap) || 0;\n  const requested = Number(body.discount) || 0;\n  const basePrice = Number(body.basePrice);\n  if (!basePrice || basePrice <= 0) throw new Error('basePrice required and must be > 0');\n  if (requested < 0) throw new Error('discount cannot be negative');\n\n  // CRITICAL FIX #1 — use caCap, never caParam\n  let maxAllowed;\n  if (userRole === 'EV_Manager' || userRole === 'PV_Manager' || userRole === 'GM') {\n    maxAllowed = caCap || 9999999;\n  } else if (userRole === 'TL') {\n    maxAllowed = Math.min(caCap || 50000, 100000);\n  } else if (userRole === 'Salesperson') {\n    maxAllowed = Math.min(caCap || 10000, 25000);\n  } else {\n    maxAllowed = caCap;\n  }\n\n  const needsApproval = requested > maxAllowed;\n  const finalPrice = basePrice - requested;\n  const quotationId = 'QUO-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();\n\n  const approver = needsApproval\n    ? users.find(u => ['EV_Manager', 'PV_Manager', 'GM'].includes(u.role) && u.status === 'Active')\n    : null;\n\n  return [{\n    json: {\n      quotationId,\n      leadId: body.leadId,\n      actorUserId: body.actorUserId,\n      userRole,\n      basePrice,\n      discount: requested,\n      maxDiscountAllowed: maxAllowed,\n      finalPrice,\n      needsApproval,\n      status: needsApproval ? 'Pending_Approval' : 'Approved',\n      managerTelegramChatId: approver ? approver.telegramChatId : '',\n      approverUserId: approver ? approver.userId : '',\n      createdAt: new Date().toISOString(),\n      variant: body.variant || '',\n      color: body.color || '',\n      customerName: body.customerName || '',\n      customerPhone: body.customerPhone || ''\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf3-needsApproval",
+      "name": "Needs Manager Approval?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        900
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needsApproval }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "wf3-notifyManager",
+      "name": "Notify Manager for Approval",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1080,
+        820
+      ],
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "={{ $json.managerTelegramChatId }}",
+        "text": "📋 *Discount Approval Required*\nQuotation: `{{ $json.quotationId }}`\nLead: `{{ $json.leadId }}`\nRequested: ₹{{ $json.discount }}\nMax Allowed: ₹{{ $json.maxDiscountAllowed }}\n\n`/approve_{{ $json.quotationId }}` or `/reject_{{ $json.quotationId }}`",
+        "additionalFields": {}
+      }
+    },
+    {
+      "id": "wf3-writeQuotation",
+      "name": "Write Quotation",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1280,
+        900
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Quotations_Master",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf3-generatePDF",
+      "name": "Generate PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        900
+      ],
+      "parameters": {
+        "url": "={{ $env.PDF_SERVICE_URL }}/generate",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ quotationId: $json.quotationId, leadId: $json.leadId, customerName: $json.customerName, basePrice: $json.basePrice, discount: $json.discount, finalPrice: $json.finalPrice, variant: $json.variant, color: $json.color }) }}"
+      }
+    },
+    {
+      "id": "wf3-uploadDrive",
+      "name": "Upload to Google Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1680,
+        900
+      ],
+      "parameters": {
+        "operation": "upload",
+        "driveId": {
+          "__rl": true,
+          "value": "={{ $env.DRIVE_ID }}",
+          "mode": "id"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "={{ $env.DRIVE_FOLDER_ID }}",
+          "mode": "id"
+        },
+        "name": "=Quotation_{{ $json.quotationId }}.pdf"
+      }
+    },
+    {
+      "id": "wf3-sendWA",
+      "name": "Send Quotation via WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1880,
+        900
+      ],
+      "parameters": {
+        "url": "={{ $env.N8N_WEBHOOK_URL }}/webhook/akar-wa-send",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ phone: $json.customerPhone, message: \"Hi \" + $json.customerName + \", your quotation \" + $json.quotationId + \" is ready. Final price: ₹\" + $json.finalPrice, leadId: $json.leadId, quotationId: $json.quotationId }) }}"
+      }
+    },
+    {
+      "id": "wf3-resp",
+      "name": "Respond Quotation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2080,
+        900
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"quotationId\": \"{{ $json.quotationId }}\", \"needsApproval\": {{ $json.needsApproval }} }"
+      }
+    },
+    {
+      "id": "wf4-webhook",
+      "name": "WF4: Booking Init Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1200
+      ],
+      "parameters": {
+        "path": "akar-booking-init",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-booking-init"
+    },
+    {
+      "id": "wf4-create",
+      "name": "createBooking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        1200
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const { leadId, variant, color, bookingAmount, paymentMode, bookingConfirmedViaWhatsApp } = body;\n  if (!leadId || !variant) throw new Error('leadId and variant required');\n  if (!bookingAmount || Number(bookingAmount) <= 0) throw new Error('bookingAmount > 0 required');\n\n  // CRITICAL FIX #12 — anti-hidden booking\n  const amount = Number(bookingAmount);\n  const suspicious = (!bookingConfirmedViaWhatsApp && amount > 0);\n\n  const bookingId = 'BK-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();\n  return [{\n    json: {\n      bookingId, leadId, variant, color: color || '',\n      bookingAmount: amount,\n      paymentMode: paymentMode || 'UPI',\n      bookingConfirmedViaWhatsApp: !!bookingConfirmedViaWhatsApp,\n      suspicious,\n      status: suspicious ? 'Flagged_Review' : 'Confirmed',\n      createdAt: new Date().toISOString(),\n      flagReason: suspicious ? 'No WhatsApp confirmation recorded for non-zero booking amount' : ''\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf4-suspicious",
+      "name": "Booking Suspicious?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        680,
+        1200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.suspicious }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "wf4-flagAudit",
+      "name": "Flag Suspicious (Audit)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        1120
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Audit_Log",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "auditId": "=FLAG-{{ $json.bookingId }}",
+            "action": "BOOKING_FLAGGED",
+            "entity": "Booking",
+            "entityId": "={{ $json.bookingId }}",
+            "actor": "system",
+            "payload": "={{ JSON.stringify($json) }}",
+            "timestamp": "={{ $now }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf4-writeBooking",
+      "name": "Write Booking",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        1200
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Bookings_Master",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf4-allocVin",
+      "name": "Trigger VIN Allocation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        1200
+      ],
+      "parameters": {
+        "url": "={{ $env.N8N_WEBHOOK_URL }}/webhook/akar-vin-allocate",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ leadId: $json.leadId, bookingId: $json.bookingId, variant: $json.variant, color: $json.color }) }}"
+      }
+    },
+    {
+      "id": "wf4-resp",
+      "name": "Respond Booking",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1480,
+        1200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"bookingId\": \"{{ $json.bookingId }}\", \"status\": \"{{ $json.status }}\" }"
+      }
+    },
+    {
+      "id": "wf5-webhook",
+      "name": "WF5: FollowUp Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1500
+      ],
+      "parameters": {
+        "path": "akar-followup",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-followup"
+    },
+    {
+      "id": "wf5-record",
+      "name": "recordFollowUp",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        1500
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  if (!body.leadId || !body.channel) throw new Error('leadId and channel required');\n  const now = new Date().toISOString();\n  return [{\n    json: {\n      followupId: 'FU-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),\n      leadId: body.leadId,\n      channel: body.channel, // WhatsApp | Telegram | Phone | In-Person\n      summary: body.summary || '',\n      nextActionAt: body.nextActionAt || '',\n      performedBy: body.performedBy || '',\n      outcome: body.outcome || '',\n      createdAt: now,\n      // downstream: update SLA first-response\n      slaId: body.leadId + '-SLA',\n      firstRespondedAt: now\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf5-writeFu",
+      "name": "Write FollowUp",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        680,
+        1500
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "FollowUps_Master",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf5-updateSla",
+      "name": "Update SLA First-Response",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        1500
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "SLA_Tracker",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "slaId": "={{ $json.slaId }}",
+            "firstRespondedAt": "={{ $json.firstRespondedAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf5-resp",
+      "name": "Respond FollowUp",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1080,
+        1500
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"followupId\": \"{{ $json.followupId }}\" }"
+      }
+    },
+    {
+      "id": "wf6-webhook",
+      "name": "WF6: VIN Allocation Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1800
+      ],
+      "parameters": {
+        "path": "akar-vin-allocate",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-vin-allocate"
+    },
+    {
+      "id": "wf6-fetchInv",
+      "name": "FetchInventory",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        1800
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master"
+      }
+    },
+    {
+      "id": "wf6-acquireLock",
+      "name": "acquireVinLock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        1800
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const inventory = $('FetchInventory').all().map(i => i.json);\n  const crypto = require('crypto');\n\n  const { leadId, bookingId, variant, color } = body;\n  if (!leadId || !variant) throw new Error('leadId and variant required');\n\n  const LOCK_TTL_MS = 60 * 1000;\n  const now = Date.now();\n\n  const candidates = inventory.filter(v => {\n    if (v.status !== 'Available') return false;\n    if (String(v.variant).toLowerCase() !== String(variant).toLowerCase()) return false;\n    if (color && String(v.color).toLowerCase() !== String(color).toLowerCase()) return false;\n    // Skip rows locked by someone else within TTL\n    if (v.lockToken && v.lockedAt) {\n      const lockedAt = new Date(v.lockedAt).getTime();\n      if (!isNaN(lockedAt) && now - lockedAt < LOCK_TTL_MS && v.lockedBy !== leadId) return false;\n    }\n    return true;\n  });\n\n  if (!candidates.length) throw new Error(`No available VIN for ${variant}/${color || 'any'}`);\n\n  // CRITICAL FIX #9 — compute runtime age, pick oldest stock first (FIFO)\n  for (const v of candidates) {\n    const entry = new Date(v.stockEntryDate || v.stockDate || now).getTime();\n    v._ageDays = Math.floor((Date.now() - entry) / 86400000);\n  }\n  candidates.sort((a, b) => b._ageDays - a._ageDays);\n\n  const chosen = candidates[0];\n  const myToken = crypto.randomBytes(16).toString('hex');\n  const lockTimestamp = new Date().toISOString();\n\n  return [{\n    json: {\n      vinId: chosen.vinId,\n      myToken,\n      lockTimestamp,\n      leadId,\n      bookingId: bookingId || '',\n      variant: chosen.variant,\n      color: chosen.color,\n      model: chosen.model,\n      ageDays: chosen._ageDays\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf6-writeLock",
+      "name": "Write Lock to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        1800
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "vinId": "={{ $json.vinId }}",
+            "lockToken": "={{ $json.myToken }}",
+            "lockedAt": "={{ $json.lockTimestamp }}",
+            "lockedBy": "={{ $json.leadId }}",
+            "status": "Locked"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf6-fetchInvFresh",
+      "name": "FetchInventoryFresh",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        1800
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master"
+      }
+    },
+    {
+      "id": "wf6-confirmLock",
+      "name": "confirmVinAllocation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        1800
+      ],
+      "parameters": {
+        "jsCode": "  const ctx = $('acquireVinLock').first().json;\n  const fresh = $('FetchInventoryFresh').all().map(i => i.json);\n  const row = fresh.find(r => r.vinId === ctx.vinId);\n  if (!row) throw new Error(`VIN ${ctx.vinId} missing after lock write`);\n\n  // CRITICAL FIX #4 — verify token match\n  if (row.lockToken !== ctx.myToken) {\n    throw new Error(`Concurrent allocation detected on ${ctx.vinId} — my token ${ctx.myToken}, sheet has ${row.lockToken}`);\n  }\n  if (row.status === 'Booked' && row.allocatedToLeadId !== ctx.leadId) {\n    throw new Error(`VIN ${ctx.vinId} already booked by ${row.allocatedToLeadId}`);\n  }\n\n  return [{\n    json: {\n      vinId: ctx.vinId,\n      leadId: ctx.leadId,\n      bookingId: ctx.bookingId,\n      variant: ctx.variant,\n      color: ctx.color,\n      model: ctx.model,\n      ageDays: ctx.ageDays,\n      allocatedAt: new Date().toISOString(),\n      status: 'Booked'\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf6-updateStatus",
+      "name": "Update VIN Status to Booked",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1480,
+        1800
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "vinId": "={{ $json.vinId }}",
+            "status": "Booked",
+            "allocatedToLeadId": "={{ $json.leadId }}",
+            "allocatedToBookingId": "={{ $json.bookingId }}",
+            "allocatedAt": "={{ $json.allocatedAt }}",
+            "lockToken": "",
+            "lockedAt": "",
+            "lockedBy": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "wf6-resp",
+      "name": "Respond VIN OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        1800
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"vinId\": \"{{ $json.vinId }}\", \"bookingId\": \"{{ $json.bookingId }}\" }"
+      }
+    },
+    {
+      "id": "wf6-errWebhook",
+      "name": "WF6: VIN Error Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        680,
+        1960
+      ],
+      "parameters": {
+        "path": "akar-vin-error",
+        "httpMethod": "POST",
+        "responseMode": "onReceived"
+      },
+      "webhookId": "akar-akar-vin-error"
+    },
+    {
+      "id": "wf6-errHandler",
+      "name": "VIN Lock Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        1960
+      ],
+      "parameters": {
+        "jsCode": "  const err = $input.first().json;\n  const crypto = require('crypto');\n  return [{\n    json: {\n      errorId: 'ERR-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex').toUpperCase(),\n      module: 'WF6_VIN',\n      payload: JSON.stringify(err),\n      retryCount: 0,\n      priority: 'HIGH',\n      nextRetryAt: new Date(Date.now() + 60000).toISOString(),\n      status: 'Pending',\n      createdAt: new Date().toISOString(),\n      lastError: String(err.error || err.message || 'unknown'),\n      releaseVinId: err.vinId || '',\n      releaseToken: err.myToken || ''\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf6-enqueueErr",
+      "name": "Enqueue VIN Error (HIGH)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        1960
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Error_Queue",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "errorId": "={{ $json.errorId }}",
+            "module": "={{ $json.module }}",
+            "payload": "={{ $json.payload }}",
+            "retryCount": 0,
+            "priority": "HIGH",
+            "nextRetryAt": "={{ $json.nextRetryAt }}",
+            "status": "Pending",
+            "createdAt": "={{ $json.createdAt }}",
+            "lastError": "={{ $json.lastError }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf6-releaseLock",
+      "name": "Release Stale Lock",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1280,
+        1960
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "vinId": "={{ $json.releaseVinId }}",
+            "lockToken": "",
+            "lockedAt": "",
+            "lockedBy": "",
+            "status": "Available"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf7-webhook",
+      "name": "WF7: Delivery Schedule Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        2200
+      ],
+      "parameters": {
+        "path": "akar-delivery-schedule",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-delivery-schedule"
+    },
+    {
+      "id": "wf7-schedule",
+      "name": "scheduleDelivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        2200
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  if (!body.bookingId) throw new Error('bookingId required');\n  const deliveryId = 'DEL-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);\n  return [{\n    json: {\n      deliveryId,\n      bookingId: body.bookingId,\n      vinId: body.vinId || '',\n      scheduledAt: body.scheduledAt || new Date(Date.now() + 7 * 86400000).toISOString(),\n      status: 'Scheduled',\n      rtoStatus: 'Pending',\n      insuranceStatus: 'Pending',\n      createdAt: new Date().toISOString()\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf7-writeDel",
+      "name": "Write Delivery",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        680,
+        2200
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Deliveries_Master",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf7-resp",
+      "name": "Respond Delivery",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        2200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"deliveryId\": \"{{ $json.deliveryId }}\" }"
+      }
+    },
+    {
+      "id": "wf8-webhook",
+      "name": "WF8: Approval Command Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        2500
+      ],
+      "parameters": {
+        "path": "akar-approve-quotation",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-approve-quotation"
+    },
+    {
+      "id": "wf8-parse",
+      "name": "approveQuotation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        2500
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const text = String(body.text || body.message || '').trim();\n  const m = text.match(/^\\/(approve|reject)_(\\S+)$/i);\n  if (!m) throw new Error('Unrecognised command');\n  return [{\n    json: {\n      quotationId: m[2],\n      action: m[1].toUpperCase(),\n      actorUserId: body.actorUserId || body.fromUserId || '',\n      status: m[1].toLowerCase() === 'approve' ? 'Approved' : 'Rejected',\n      approvedAt: new Date().toISOString()\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf8-updateQuo",
+      "name": "Update Quotation Status",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        680,
+        2500
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Quotations_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "quotationId": "={{ $json.quotationId }}",
+            "status": "={{ $json.status }}",
+            "approvedBy": "={{ $json.actorUserId }}",
+            "approvedAt": "={{ $json.approvedAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf8-auditApp",
+      "name": "Audit Approval",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        2500
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Audit_Log",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "auditId": "=AUD-APPR-{{ $json.quotationId }}",
+            "action": "=QUOTATION_{{ $json.action }}",
+            "entity": "Quotation",
+            "entityId": "={{ $json.quotationId }}",
+            "actor": "={{ $json.actorUserId }}",
+            "payload": "={{ JSON.stringify($json) }}",
+            "timestamp": "={{ $json.approvedAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf8-resp",
+      "name": "Respond Approval",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1080,
+        2500
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"quotationId\": \"{{ $json.quotationId }}\", \"status\": \"{{ $json.status }}\" }"
+      }
+    },
+    {
+      "id": "wf9-cron",
+      "name": "WF9: Inventory Age — Daily 1am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        2800
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 1 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wf9-fetchInv",
+      "name": "FetchInventoryForAge",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        2800
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master"
+      }
+    },
+    {
+      "id": "wf9-recompute",
+      "name": "recomputeInventoryAge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        2800
+      ],
+      "parameters": {
+        "jsCode": "  const inv = $('FetchInventoryForAge').all().map(i => i.json);\n  return inv.map(v => {\n    const entry = new Date(v.stockEntryDate || v.stockDate || Date.now()).getTime();\n    const ageDays = Math.floor((Date.now() - entry) / 86400000);\n    return {\n      json: {\n        vinId: v.vinId,\n        ageDays,\n        ageBucket: ageDays <= 30 ? 'Fresh' : ageDays <= 60 ? 'Aging' : ageDays <= 90 ? 'Stale' : 'Critical',\n        recomputedAt: new Date().toISOString()\n      }\n    };\n  });"
+      }
+    },
+    {
+      "id": "wf9-update",
+      "name": "Update Inventory Age",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        2800
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Inventory_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "vinId": "={{ $json.vinId }}",
+            "ageDays": "={{ $json.ageDays }}",
+            "ageBucket": "={{ $json.ageBucket }}",
+            "ageRecomputedAt": "={{ $json.recomputedAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf10-cron",
+      "name": "WF10: SLA Check — Every 5 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        3100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wf10-fetchSLA",
+      "name": "FetchSLATracker",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        3040
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "SLA_Tracker"
+      }
+    },
+    {
+      "id": "wf10-fetchUsers",
+      "name": "WF10 FetchUsers",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        3160
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Users_Master"
+      }
+    },
+    {
+      "id": "wf10-check",
+      "name": "checkAndEnforceSLA",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        3100
+      ],
+      "parameters": {
+        "jsCode": "  const slaRows = $('FetchSLATracker').all().map(i => i.json);\n  const users = $('WF10 FetchUsers').all().map(i => i.json);\n  const now = Date.now();\n  const actions = [];\n\n  for (const s of slaRows) {\n    if (s.status === 'Closed') continue;\n    const assignedAt = new Date(s.assignedAt).getTime();\n    if (isNaN(assignedAt)) continue;\n    const firstRespondedAt = s.firstRespondedAt ? new Date(s.firstRespondedAt).getTime() : null;\n    const slaMin = Number(s.firstResponseSLA) || 30;\n    const elapsedMin = (now - assignedAt) / 60000;\n    const esc = Number(s.escalationLevel) || 0;\n\n    if (firstRespondedAt) continue;\n\n    const salesperson = users.find(u => u.userId === s.assignedTo);\n    const tl = salesperson && users.find(u => u.userId === salesperson.reportsTo);\n    const mgr = tl && users.find(u => u.userId === tl.reportsTo);\n\n    // Level 1: 100% of SLA — ping salesperson\n    if (elapsedMin >= slaMin && esc < 1 && salesperson && salesperson.telegramChatId) {\n      actions.push({\n        type: 'TELEGRAM',\n        slaId: s.slaId, leadId: s.leadId,\n        chatId: salesperson.telegramChatId,\n        message: `⏰ SLA breach — lead ${s.leadId} awaiting first response (${Math.round(elapsedMin)}m elapsed).`,\n        newEscalationLevel: 1\n      });\n    }\n    // Level 2: 150% — alert TL\n    if (elapsedMin >= slaMin * 1.5 && esc < 2 && tl && tl.telegramChatId) {\n      actions.push({\n        type: 'TELEGRAM',\n        slaId: s.slaId, leadId: s.leadId,\n        chatId: tl.telegramChatId,\n        message: `🚨 Escalation L2 — lead ${s.leadId} still not responded (${Math.round(elapsedMin)}m). Owner: ${s.assignedTo}`,\n        newEscalationLevel: 2\n      });\n    }\n    // Level 3: 200% — alert Manager + auto-reassign to TL\n    if (elapsedMin >= slaMin * 2 && esc < 3) {\n      if (mgr && mgr.telegramChatId) {\n        actions.push({\n          type: 'TELEGRAM',\n          slaId: s.slaId, leadId: s.leadId,\n          chatId: mgr.telegramChatId,\n          message: `🔥 Escalation L3 — lead ${s.leadId} auto-reassigning to TL (${Math.round(elapsedMin)}m elapsed).`,\n          newEscalationLevel: 3\n        });\n      }\n      if (tl) {\n        actions.push({\n          type: 'REASSIGN',\n          slaId: s.slaId, leadId: s.leadId,\n          newAssignedTo: tl.userId,\n          newEscalationLevel: 3\n        });\n      }\n    }\n  }\n\n  return actions.length ? actions.map(a => ({ json: a })) : [{ json: { type: 'NOOP' } }];"
+      }
+    },
+    {
+      "id": "wf10-splitActions",
+      "name": "Split Escalation Actions",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        880,
+        3100
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "wf10-routeAction",
+      "name": "Route Action Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1080,
+        3100
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "TELEGRAM",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.type }}",
+                    "rightValue": "TELEGRAM",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "outputKey": "REASSIGN",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.type }}",
+                    "rightValue": "REASSIGN",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "wf10-sendTg",
+      "name": "Send SLA Alert via Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1280,
+        3040
+      ],
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {}
+      }
+    },
+    {
+      "id": "wf10-updateSlaLvl",
+      "name": "Bump Escalation Level",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1480,
+        3040
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "SLA_Tracker",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "slaId": "={{ $json.slaId }}",
+            "escalationLevel": "={{ $json.newEscalationLevel }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf10-reassign",
+      "name": "Auto-Reassign Lead",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1280,
+        3160
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "leadId": "={{ $json.leadId }}",
+            "assignedTo": "={{ $json.newAssignedTo }}",
+            "assignedAt": "={{ $now }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf10-updateSlaLvl2",
+      "name": "Bump Escalation (Reassign)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1480,
+        3160
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "SLA_Tracker",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "slaId": "={{ $json.slaId }}",
+            "assignedTo": "={{ $json.newAssignedTo }}",
+            "assignedAt": "={{ $now }}",
+            "escalationLevel": "={{ $json.newEscalationLevel }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf11-cron",
+      "name": "WF11: Error Retry — Every 10 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        3500
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wf11-fetchErrors",
+      "name": "FetchErrorQueue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        3500
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Error_Queue"
+      }
+    },
+    {
+      "id": "wf11-process",
+      "name": "processErrorQueue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        3500
+      ],
+      "parameters": {
+        "jsCode": "  const rows = $('FetchErrorQueue').all().map(i => i.json);\n  const now = Date.now();\n  const priorityOrder = { HIGH: 0, MEDIUM: 1, LOW: 2 };\n\n  const ready = rows\n    .filter(r => {\n      if (r.status === 'Resolved' || r.status === 'Escalated') return false;\n      const retryCount = Number(r.retryCount) || 0;\n      if (retryCount >= 5) return false;\n      const next = r.nextRetryAt ? new Date(r.nextRetryAt).getTime() : 0;\n      return now >= next;\n    })\n    .sort((a, b) =>\n      (priorityOrder[a.priority] ?? 3) - (priorityOrder[b.priority] ?? 3) ||\n      new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()\n    );\n\n  return ready.slice(0, 25).map(r => {\n    const retryCount = (Number(r.retryCount) || 0) + 1;\n    // Exponential backoff: 1m, 5m, 15m, 60m, 6h\n    const backoffMs = [60000, 300000, 900000, 3600000, 21600000][Math.min(retryCount - 1, 4)];\n    const escalate = retryCount >= 5;\n    return {\n      json: {\n        errorId: r.errorId,\n        module: r.module,\n        payload: r.payload,\n        priority: r.priority,\n        retryCount,\n        nextRetryAt: new Date(now + backoffMs).toISOString(),\n        status: escalate ? 'Escalated' : 'Retrying',\n        lastAttemptAt: new Date(now).toISOString()\n      }\n    };\n  });"
+      }
+    },
+    {
+      "id": "wf11-retryHttp",
+      "name": "Retry via HTTP",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        3500
+      ],
+      "parameters": {
+        "url": "={{ $env.N8N_WEBHOOK_URL }}/webhook/akar-retry-dispatch",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ module: $json.module, errorId: $json.errorId, payload: $json.payload }) }}"
+      }
+    },
+    {
+      "id": "wf11-updateStatus",
+      "name": "Update Error Status",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        3500
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Error_Queue",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "errorId": "={{ $json.errorId }}",
+            "retryCount": "={{ $json.retryCount }}",
+            "status": "={{ $json.status }}",
+            "nextRetryAt": "={{ $json.nextRetryAt }}",
+            "lastAttemptAt": "={{ $json.lastAttemptAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf12-webhook",
+      "name": "WF12: WA Send Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        3800
+      ],
+      "parameters": {
+        "path": "akar-wa-send",
+        "httpMethod": "POST",
+        "responseMode": "responseNode"
+      },
+      "webhookId": "akar-akar-wa-send"
+    },
+    {
+      "id": "wf12-fetchRate",
+      "name": "FetchRateTracker",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        3800
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "WA_Rate_Tracker"
+      }
+    },
+    {
+      "id": "wf12-checkRate",
+      "name": "checkRateLimit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        3800
+      ],
+      "parameters": {
+        "jsCode": "  const body = $input.first().json.body || $input.first().json;\n  const tracker = $('FetchRateTracker').all().map(i => i.json);\n  const MAX_PER_HOUR = 70;\n  const MIN_GAP_MS = 500;\n  const now = Date.now();\n\n  let row = tracker.find(r => r.trackerId === 'GLOBAL') || {\n    trackerId: 'GLOBAL', messageCount: 0, windowStart: new Date(now).toISOString(), lastSentAt: null\n  };\n\n  const windowStart = new Date(row.windowStart).getTime() || now;\n  let count = Number(row.messageCount) || 0;\n  let newWindowStart = row.windowStart;\n\n  // Sliding 1-hour window reset\n  if (now - windowStart >= 3600000) {\n    count = 0;\n    newWindowStart = new Date(now).toISOString();\n  }\n\n  // 500ms minimum gap enforcement\n  const lastSentMs = row.lastSentAt ? new Date(row.lastSentAt).getTime() : 0;\n  const gap = now - lastSentMs;\n  const waitMs = gap < MIN_GAP_MS ? (MIN_GAP_MS - gap) : 0;\n\n  if (count >= MAX_PER_HOUR) {\n    // Over cap — queue it\n    return [{\n      json: {\n        rateLimited: true,\n        phone: body.phone, message: body.message, leadId: body.leadId || '',\n        quotationId: body.quotationId || '',\n        _queue: true\n      }\n    }];\n  }\n\n  if (waitMs > 0) {\n    const until = now + waitMs;\n    while (Date.now() < until) { /* micro-wait */ }\n  }\n\n  return [{\n    json: {\n      rateLimited: false,\n      phone: body.phone,\n      message: body.message,\n      newMessageCount: count + 1,\n      newWindowStart,\n      lastSentAt: new Date(Date.now()).toISOString(),\n      trackerId: 'GLOBAL'\n    }\n  }];"
+      }
+    },
+    {
+      "id": "wf12-isLimited",
+      "name": "Rate Limited?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        3800
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.rateLimited }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "wf12-errQueue",
+      "name": "Queue on Rate Limit",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        3720
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Error_Queue",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "errorId": "=RATE-{{ $now }}",
+            "module": "WF12",
+            "payload": "={{ JSON.stringify($json) }}",
+            "retryCount": 0,
+            "priority": "MEDIUM",
+            "nextRetryAt": "={{ $now }}",
+            "status": "Pending",
+            "createdAt": "={{ $now }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf12-respQueue",
+      "name": "Respond Queued",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1280,
+        3720
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": false, \"queued\": true, \"reason\": \"rate-limited\" }"
+      }
+    },
+    {
+      "id": "wf12-sendWA",
+      "name": "Send via WhatsApp API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1080,
+        3880
+      ],
+      "parameters": {
+        "url": "={{ $env.WHATSAPP_API_URL }}/messages",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: \"whatsapp\", to: $json.phone, type: \"text\", text: { body: $json.message } }) }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify({ \"Authorization\": \"Bearer \" + $env.WHATSAPP_TOKEN, \"Content-Type\": \"application/json\" }) }}"
+      }
+    },
+    {
+      "id": "wf12-updateRate",
+      "name": "Update Rate Counter",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1280,
+        3880
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "WA_Rate_Tracker",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "trackerId": "GLOBAL",
+            "messageCount": "={{ $('checkRateLimit').item.json.newMessageCount }}",
+            "windowStart": "={{ $('checkRateLimit').item.json.newWindowStart }}",
+            "lastSentAt": "={{ $('checkRateLimit').item.json.lastSentAt }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "wf12-resp",
+      "name": "Respond Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1480,
+        3880
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"sent\": true }"
+      }
+    },
+    {
+      "id": "wf13-cron",
+      "name": "WF13: Archive — Daily 2am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        4200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wf13-fetchLeads",
+      "name": "WF13 FetchAllLeads",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        460,
+        4200
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Master"
+      }
+    },
+    {
+      "id": "wf13-select",
+      "name": "archiveOldLeads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        4200
+      ],
+      "parameters": {
+        "jsCode": "  const leads = $('WF13 FetchAllLeads').all().map(i => i.json);\n  const cutoff = Date.now() - 90 * 86400000;\n  return leads\n    .filter(l => {\n      if (!['Closed', 'Won', 'Lost'].includes(l.status)) return false;\n      const closedAt = l.closedAt ? new Date(l.closedAt).getTime() : 0;\n      return closedAt && closedAt < cutoff;\n    })\n    .map(l => ({ json: { ...l, archivedAt: new Date().toISOString() } }));"
+      }
+    },
+    {
+      "id": "wf13-writeArchive",
+      "name": "Write to Leads_Archive",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        880,
+        4200
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Archive",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        }
+      }
+    },
+    {
+      "id": "wf13-markArchived",
+      "name": "Mark Leads Archived",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [
+        1080,
+        4200
+      ],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $env.GOOGLE_SHEET_ID }}",
+        "sheetName": "Leads_Master",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "leadId": "={{ $json.leadId }}",
+            "status": "Archived"
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "WF1: Lead Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "FetchUsers",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "FetchAllLeads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchUsers": {
+      "main": [
+        [
+          {
+            "node": "validateAndDedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchAllLeads": {
+      "main": [
+        [
+          {
+            "node": "validateAndDedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "validateAndDedup": {
+      "main": [
+        [
+          {
+            "node": "Is Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Respond Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Lead to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Lead to Sheet": {
+      "main": [
+        [
+          {
+            "node": "Init SLA Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init SLA Record": {
+      "main": [
+        [
+          {
+            "node": "WF1 Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF1 Audit Log": {
+      "main": [
+        [
+          {
+            "node": "Write Audit Row",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "FetchInventoryForButtons",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchInventoryForButtons": {
+      "main": [
+        [
+          {
+            "node": "buildVariantButtons",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "buildVariantButtons": {
+      "main": [
+        [
+          {
+            "node": "Split Callback Rows",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Salesperson (Buttons)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Callback Rows": {
+      "main": [
+        [
+          {
+            "node": "Write Callback_Map Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Salesperson (Buttons)": {
+      "main": [
+        [
+          {
+            "node": "Respond OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF2: Telegram Callback Webhook": {
+      "main": [
+        [
+          {
+            "node": "decodeCallbackData",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "decodeCallbackData": {
+      "main": [
+        [
+          {
+            "node": "FetchCallbackMap",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchCallbackMap": {
+      "main": [
+        [
+          {
+            "node": "lookupCallbackMap",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "lookupCallbackMap": {
+      "main": [
+        [
+          {
+            "node": "Mark Callback Used",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Callback Used": {
+      "main": [
+        [
+          {
+            "node": "Trigger Booking Init",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF3: Quotation Webhook": {
+      "main": [
+        [
+          {
+            "node": "WF3 FetchUsers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF3 FetchUsers": {
+      "main": [
+        [
+          {
+            "node": "calculateDiscount",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "calculateDiscount": {
+      "main": [
+        [
+          {
+            "node": "Needs Manager Approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Manager Approval?": {
+      "main": [
+        [
+          {
+            "node": "Notify Manager for Approval",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Write Quotation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Quotation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Manager for Approval": {
+      "main": [
+        []
+      ]
+    },
+    "Write Quotation": {
+      "main": [
+        [
+          {
+            "node": "Generate PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate PDF": {
+      "main": [
+        [
+          {
+            "node": "Upload to Google Drive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload to Google Drive": {
+      "main": [
+        [
+          {
+            "node": "Send Quotation via WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Quotation via WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Respond Quotation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF4: Booking Init Webhook": {
+      "main": [
+        [
+          {
+            "node": "createBooking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "createBooking": {
+      "main": [
+        [
+          {
+            "node": "Booking Suspicious?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Booking Suspicious?": {
+      "main": [
+        [
+          {
+            "node": "Flag Suspicious (Audit)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Write Booking",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flag Suspicious (Audit)": {
+      "main": [
+        []
+      ]
+    },
+    "Write Booking": {
+      "main": [
+        [
+          {
+            "node": "Trigger VIN Allocation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger VIN Allocation": {
+      "main": [
+        [
+          {
+            "node": "Respond Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF5: FollowUp Webhook": {
+      "main": [
+        [
+          {
+            "node": "recordFollowUp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "recordFollowUp": {
+      "main": [
+        [
+          {
+            "node": "Write FollowUp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write FollowUp": {
+      "main": [
+        [
+          {
+            "node": "Update SLA First-Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update SLA First-Response": {
+      "main": [
+        [
+          {
+            "node": "Respond FollowUp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF6: VIN Allocation Webhook": {
+      "main": [
+        [
+          {
+            "node": "FetchInventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchInventory": {
+      "main": [
+        [
+          {
+            "node": "acquireVinLock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "acquireVinLock": {
+      "main": [
+        [
+          {
+            "node": "Write Lock to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Lock to Sheet": {
+      "main": [
+        [
+          {
+            "node": "FetchInventoryFresh",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchInventoryFresh": {
+      "main": [
+        [
+          {
+            "node": "confirmVinAllocation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "confirmVinAllocation": {
+      "main": [
+        [
+          {
+            "node": "Update VIN Status to Booked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update VIN Status to Booked": {
+      "main": [
+        [
+          {
+            "node": "Respond VIN OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF6: VIN Error Webhook": {
+      "main": [
+        [
+          {
+            "node": "VIN Lock Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VIN Lock Error Handler": {
+      "main": [
+        [
+          {
+            "node": "Enqueue VIN Error (HIGH)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Release Stale Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF7: Delivery Schedule Webhook": {
+      "main": [
+        [
+          {
+            "node": "scheduleDelivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "scheduleDelivery": {
+      "main": [
+        [
+          {
+            "node": "Write Delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Delivery": {
+      "main": [
+        [
+          {
+            "node": "Respond Delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF8: Approval Command Webhook": {
+      "main": [
+        [
+          {
+            "node": "approveQuotation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "approveQuotation": {
+      "main": [
+        [
+          {
+            "node": "Update Quotation Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Quotation Status": {
+      "main": [
+        [
+          {
+            "node": "Audit Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Approval": {
+      "main": [
+        [
+          {
+            "node": "Respond Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF9: Inventory Age — Daily 1am": {
+      "main": [
+        [
+          {
+            "node": "FetchInventoryForAge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchInventoryForAge": {
+      "main": [
+        [
+          {
+            "node": "recomputeInventoryAge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "recomputeInventoryAge": {
+      "main": [
+        [
+          {
+            "node": "Update Inventory Age",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF10: SLA Check — Every 5 min": {
+      "main": [
+        [
+          {
+            "node": "FetchSLATracker",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "WF10 FetchUsers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchSLATracker": {
+      "main": [
+        [
+          {
+            "node": "checkAndEnforceSLA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF10 FetchUsers": {
+      "main": [
+        [
+          {
+            "node": "checkAndEnforceSLA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "checkAndEnforceSLA": {
+      "main": [
+        [
+          {
+            "node": "Split Escalation Actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Escalation Actions": {
+      "main": [
+        [
+          {
+            "node": "Route Action Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Action Type": {
+      "main": [
+        [
+          {
+            "node": "Send SLA Alert via Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Auto-Reassign Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send SLA Alert via Telegram": {
+      "main": [
+        [
+          {
+            "node": "Bump Escalation Level",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto-Reassign Lead": {
+      "main": [
+        [
+          {
+            "node": "Bump Escalation (Reassign)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF11: Error Retry — Every 10 min": {
+      "main": [
+        [
+          {
+            "node": "FetchErrorQueue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchErrorQueue": {
+      "main": [
+        [
+          {
+            "node": "processErrorQueue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "processErrorQueue": {
+      "main": [
+        [
+          {
+            "node": "Retry via HTTP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retry via HTTP": {
+      "main": [
+        [
+          {
+            "node": "Update Error Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF12: WA Send Webhook": {
+      "main": [
+        [
+          {
+            "node": "FetchRateTracker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchRateTracker": {
+      "main": [
+        [
+          {
+            "node": "checkRateLimit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "checkRateLimit": {
+      "main": [
+        [
+          {
+            "node": "Rate Limited?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limited?": {
+      "main": [
+        [
+          {
+            "node": "Queue on Rate Limit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send via WhatsApp API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue on Rate Limit": {
+      "main": [
+        [
+          {
+            "node": "Respond Queued",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send via WhatsApp API": {
+      "main": [
+        [
+          {
+            "node": "Update Rate Counter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Rate Counter": {
+      "main": [
+        [
+          {
+            "node": "Respond Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF13: Archive — Daily 2am": {
+      "main": [
+        [
+          {
+            "node": "WF13 FetchAllLeads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WF13 FetchAllLeads": {
+      "main": [
+        [
+          {
+            "node": "archiveOldLeads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "archiveOldLeads": {
+      "main": [
+        [
+          {
+            "node": "Write to Leads_Archive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write to Leads_Archive": {
+      "main": [
+        [
+          {
+            "node": "Mark Leads Archived",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "tags": [
+    {
+      "name": "AKAR"
+    },
+    {
+      "name": "CRM"
+    },
+    {
+      "name": "V3"
+    }
+  ],
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "version": "3.0.0",
+    "system": "AKAR CRM",
+    "buildDate": "2026-04"
+  },
+  "pinData": {}
+}
